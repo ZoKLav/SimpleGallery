@@ -2,6 +2,16 @@
 
 Every megacorporation is evil. The ones that want an account before they'll show you a picture from your own phone can get fucked. SimpleGallery has no accounts, ads, trackers, or internet permission.
 
+## Screenshots
+
+![Screenshot 1](media/1.jpg)
+![Screenshot 2](media/2.jpg)
+![Screenshot 3](media/3.jpg)
+
+## Video of the editor
+
+[Watch demonstration video](media/video.mp4)
+
 ## Install the APK
 
 The APK is the file you install. If you open the source folder, all you'll get is a source folder. Android 8.0 or newer is required. The package is `com.zoeykl.simplegallery`. If you still have the early build with a different package name, Android keeps a separate launcher entry for it. Your photos and any exported copies stay in their existing folders.
