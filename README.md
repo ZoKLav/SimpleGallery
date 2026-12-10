@@ -4,9 +4,13 @@ Every megacorporation is evil. The ones that want an account before they'll show
 
 ## Screenshots
 
-![Screenshot 1](media/1.jpg)
-![Screenshot 2](media/2.jpg)
-![Screenshot 3](media/3.jpg)
+## Screenshots
+
+<p align="center">
+  <img src="media/1.jpg" width="32%" />
+  <img src="media/2.jpg" width="32%" />
+  <img src="media/3.jpg" width="32%" />
+</p>
 
 ## Video of the editor
 
