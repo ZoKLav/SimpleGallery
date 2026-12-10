@@ -1,5 +1,11 @@
 # SimpleGallery changelog
 
+## 1.2.7
+
+- Added Files access in Settings for local deletion after Gallery’s own confirmation. Writable document grants are also used when available.
+- Enabled the shared-storage write permission on Android 10 and added Music and audio alongside Photos and videos in Settings on Android 13 and later.
+- Kept Android’s per-file approval for files the app cannot delete with its current access.
+
 ## 1.2.6
 
 - Removed the bundled JXLatte decoder. SimpleGallery reads the supported static lossless JPEG XL variants with its own Java decoder.

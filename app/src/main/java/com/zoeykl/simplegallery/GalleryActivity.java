@@ -23,11 +23,14 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Process;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.LruCache;
 import android.util.Size;
@@ -80,6 +83,7 @@ public final class GalleryActivity extends Activity {
     private int themeRequest;
     private static final int PICK = 10, PICK_WALLPAPER = 11, SAVE = 12, PERMISSION = 13, PICK_FOLDER = 14;
     private static final int DELETE_SYSTEM = 15, DELETE_RETRY = 16, DELETE_PERMISSION = 17;
+    private static final int FILES_ACCESS = 18, AUDIO_ACCESS = 19;
     private static final int EDIT_LIMIT = 2400;
 
     private final ExecutorService work = Executors.newSingleThreadExecutor();
@@ -764,7 +768,13 @@ public final class GalleryActivity extends Activity {
         });
 
         content.addView(settingsAction("Manage folder access", this::manageFolders));
-        if (!hasFullPermission()) content.addView(settingsAction("Media access", this::requestGallery));
+        content.addView(settingsAction("Photos and videos", this::requestGallery));
+        content.addView(settingsAction(hasFileWriteAccess() ? "Files access · Allowed" : "Files access",
+                this::requestFilesAccess));
+        if (Build.VERSION.SDK_INT >= 33) {
+            content.addView(settingsAction(allowed(Manifest.permission.READ_MEDIA_AUDIO)
+                    ? "Music and audio · Allowed" : "Music and audio", this::requestAudioAccess));
+        }
         if (!followingTheme) content.addView(new ThemeControls(this, new Appearance(this), () -> refreshTheme(true)));
         TextView credit = label("Developed by ZoeyKL", 14, MUTED);
         credit.setGravity(Gravity.CENTER);
@@ -984,13 +994,57 @@ public final class GalleryActivity extends Activity {
         else requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, PERMISSION);
     }
 
+    private boolean hasFileWriteAccess() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return (Build.VERSION.SDK_INT < 29 || Environment.isExternalStorageLegacy())
+                && allowed(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+    }
+
+    private void requestFilesAccess() {
+        if (Build.VERSION.SDK_INT < 30) {
+            if (!allowed(Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+                requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, FILES_ACCESS);
+            } else openPermissionSettings();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Files access")
+                .setMessage("Allow access to manage shared files. SimpleGallery can then delete local files after its own confirmation.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Open system settings", (dialog, which) -> {
+                    try {
+                        startActivityForResult(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.fromParts("package", getPackageName(), null)), FILES_ACCESS);
+                    } catch (RuntimeException ex) {
+                        try {
+                            startActivityForResult(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                                    FILES_ACCESS);
+                        } catch (RuntimeException unavailable) { tell("Files access settings are unavailable."); }
+                    }
+                }).show();
+    }
+
+    private void requestAudioAccess() {
+        if (allowed(Manifest.permission.READ_MEDIA_AUDIO)) openPermissionSettings();
+        else requestPermissions(new String[]{Manifest.permission.READ_MEDIA_AUDIO}, AUDIO_ACCESS);
+    }
+
+    private void openPermissionSettings() {
+        try {
+            startActivityForResult(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", getPackageName(), null)), FILES_ACCESS);
+        } catch (RuntimeException ex) { tell("App permission settings are unavailable."); }
+    }
+
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
         super.onRequestPermissionsResult(code, permissions, grants);
         if (code == PERMISSION && screen == Screen.GALLERY) showGallery();
-        else if (code == PERMISSION && screen == Screen.SETTINGS) showSettings();
+        else if ((code == PERMISSION || code == FILES_ACCESS || code == AUDIO_ACCESS)
+                && screen == Screen.SETTINGS) showSettings();
         else if (code == DELETE_PERMISSION) {
-            if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) performDelete(false);
-            else clearDelete();
+            if ((grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED)
+                    || (Build.VERSION.SDK_INT == 29 && MediaActions.isMediaUri(deleteTarget))) {
+                performDelete(true);
+            } else clearDelete();
         }
     }
 
@@ -1156,22 +1210,20 @@ public final class GalleryActivity extends Activity {
         deleteName = media.name;
         int token = generation;
         work.submit(() -> {
-            Uri indexed = library.indexedUriFor(media);
+            boolean document = DocumentsContract.isDocumentUri(this, media.uri);
+            boolean writableDocument = document && canDeleteDocument(media.uri);
+            Uri indexed = writableDocument ? null : library.indexedUriFor(media);
             runOnUiThread(() -> {
                 if (destroyed || !media.uri.equals(deleteOriginal)) return;
                 if (generation != token) { clearDelete(); return; }
                 if (indexed != null) {
                     deleteTarget = indexed;
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        try {
-                            android.app.PendingIntent approval = MediaStore.createDeleteRequest(getContentResolver(),
-                                    java.util.Collections.singletonList(indexed));
-                            askAndroidToDelete(approval, DELETE_SYSTEM);
-                        } catch (RuntimeException ex) { deleteFailed(); }
+                    if (Build.VERSION.SDK_INT >= 30 && !hasFileWriteAccess()) {
+                        requestIndexedDelete(indexed);
                         return;
                     }
-                } else if (DocumentsContract.isDocumentUri(this, media.uri)
-                        || Build.VERSION.SDK_INT <= 28 && "file".equals(media.uri.getScheme()) && readableUri(media.uri)) {
+                } else if (document || (Build.VERSION.SDK_INT <= 29 || hasFileWriteAccess())
+                        && "file".equals(media.uri.getScheme()) && readableUri(media.uri)) {
                     deleteTarget = media.uri;
                 } else {
                     deleteFailed();
@@ -1181,7 +1233,7 @@ public final class GalleryActivity extends Activity {
                         .setTitle("Delete file?").setMessage(deleteName)
                         .setNegativeButton("Cancel", (dialog, which) -> clearDelete())
                         .setPositiveButton("Delete", (dialog, which) -> {
-                            if (Build.VERSION.SDK_INT <= 28 && (MediaActions.isMediaUri(deleteTarget)
+                            if (Build.VERSION.SDK_INT <= 29 && (MediaActions.isMediaUri(deleteTarget)
                                     || "file".equals(deleteTarget.getScheme()))
                                     && !allowed(Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
                                 requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, DELETE_PERMISSION);
@@ -1193,6 +1245,24 @@ public final class GalleryActivity extends Activity {
                 confirm.show();
             });
         });
+    }
+
+    private boolean canDeleteDocument(Uri uri) {
+        if (checkUriPermission(uri, Process.myPid(), Process.myUid(), Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                != PackageManager.PERMISSION_GRANTED) return false;
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{DocumentsContract.Document.COLUMN_FLAGS}, null, null, null)) {
+            return cursor != null && cursor.moveToFirst()
+                    && (cursor.getInt(0) & DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0;
+        } catch (RuntimeException ex) { return false; }
+    }
+
+    private void requestIndexedDelete(Uri indexed) {
+        try {
+            android.app.PendingIntent approval = MediaStore.createDeleteRequest(getContentResolver(),
+                    java.util.Collections.singletonList(indexed));
+            askAndroidToDelete(approval, DELETE_SYSTEM);
+        } catch (RuntimeException ex) { deleteFailed(); }
     }
 
     private void askAndroidToDelete(android.app.PendingIntent approval, int request) {
@@ -1207,16 +1277,17 @@ public final class GalleryActivity extends Activity {
             try {
                 boolean deleted;
                 if ("file".equals(target.getScheme())) {
-                    File file = new File(target.getPath()).getCanonicalFile();
-                    deleted = readableUri(Uri.fromFile(file)) && file.isFile() && file.delete();
+                    deleted = deleteLocalFile(target);
                 } else if (MediaActions.isMediaUri(target)) {
-                    deleted = getContentResolver().delete(target, null, null) > 0;
+                    deleted = deleteIndexedFile(target);
                 } else {
                     deleted = DocumentsContract.deleteDocument(getContentResolver(), target);
                 }
                 runOnUiThread(() -> {
                     if (!destroyed && target.equals(deleteTarget)) {
                         if (deleted) deleteFinished();
+                        else if (mayAsk && Build.VERSION.SDK_INT >= 30 && MediaActions.isMediaUri(target))
+                            requestIndexedDelete(target);
                         else deleteFailed();
                     }
                 });
@@ -1226,10 +1297,42 @@ public final class GalleryActivity extends Activity {
                     android.app.PendingIntent approval = mayAsk && Build.VERSION.SDK_INT == 29
                             ? DeleteApi29.approval(ex) : null;
                     if (approval != null) askAndroidToDelete(approval, DELETE_RETRY);
+                    else if (mayAsk && Build.VERSION.SDK_INT >= 30 && MediaActions.isMediaUri(target))
+                        requestIndexedDelete(target);
                     else deleteFailed();
                 });
             }
         });
+    }
+
+    private boolean deleteIndexedFile(Uri target) throws IOException {
+        try {
+            if (getContentResolver().delete(target, null, null) > 0) return true;
+        } catch (SecurityException denied) {
+            if (!hasFileWriteAccess() || !deleteIndexedPath(target)) throw denied;
+            return true;
+        }
+        return hasFileWriteAccess() && deleteIndexedPath(target);
+    }
+
+    private boolean deleteIndexedPath(Uri target) throws IOException {
+        String path;
+        try (Cursor cursor = getContentResolver().query(target, new String[]{MediaStore.MediaColumns.DATA},
+                null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()) return false;
+            path = cursor.getString(0);
+        }
+        return path != null && deleteLocalFile(Uri.fromFile(new File(path)));
+    }
+
+    private boolean deleteLocalFile(Uri uri) {
+        if (!hasFileWriteAccess() || !readableUri(uri)) return false;
+        File file = new File(uri.getPath()).getAbsoluteFile();
+        if (!file.isFile() || !file.delete()) return false;
+        if (Build.VERSION.SDK_INT <= 29) {
+            android.media.MediaScannerConnection.scanFile(this, new String[]{file.getPath()}, null, null);
+        }
+        return true;
     }
 
     private static final class DeleteApi29 {
@@ -1749,7 +1852,10 @@ public final class GalleryActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == DELETE_SYSTEM || request == DELETE_RETRY) {
+        if (request == FILES_ACCESS) {
+            if (screen == Screen.SETTINGS) showSettings();
+            else if (screen == Screen.GALLERY) showGallery();
+        } else if (request == DELETE_SYSTEM || request == DELETE_RETRY) {
             if (deleteTarget == null) return;
             if (result != RESULT_OK) clearDelete();
             else if (request == DELETE_RETRY) performDelete(false);

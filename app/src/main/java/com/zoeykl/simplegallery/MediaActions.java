@@ -111,9 +111,10 @@ final class MediaActions {
     }
 
     static boolean isMediaUri(Uri uri) {
-        if (!"content".equals(uri.getScheme()) || !"media".equals(uri.getAuthority())) return false;
+        if (uri == null || !"content".equals(uri.getScheme()) || !"media".equals(uri.getAuthority())) return false;
         java.util.List<String> parts = uri.getPathSegments();
-        if (parts.size() < 3) return false;
+        if (parts.size() != 4 || !"media".equals(parts.get(2))
+                || !("images".equals(parts.get(1)) || "video".equals(parts.get(1)))) return false;
         String last = parts.get(parts.size() - 1);
         return !last.isEmpty() && last.matches("[0-9]+");
     }
