@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 
@@ -88,8 +89,9 @@ final class GalleryLibrary {
 
     private void addIndexed(Uri collection, String volume, boolean video, Folder scope, Feed result) {
         boolean legacy = volume == null;
-        String[] columns = {"_id", "_display_name", "mime_type", "date_modified",
-                legacy ? "_data" : "relative_path"};
+        String[] columns = legacy
+                ? new String[]{"_id", "_display_name", "mime_type", "date_modified", "_data"}
+                : new String[]{"_id", "_display_name", "mime_type", "date_modified", "relative_path", "_data"};
         String selection = null;
         String[] args = null;
         if (!legacy && scope != null && !scope.path.isEmpty()) {
@@ -98,24 +100,62 @@ final class GalleryLibrary {
         }
         try (Cursor cursor = resolver.query(collection, columns, selection, args, null)) {
             while (cursor != null && cursor.moveToNext() && !Thread.currentThread().isInterrupted()) {
-                Folder location = legacy ? folderForAbsolutePath(cursor.getString(4)) :
-                        Folder.indexed(volume, normalizeRelative(cursor.getString(4)));
+                String path = cursor.getString(4);
+                String absolutePath = legacy ? path : cursor.getString(5);
+                // MediaStore may still return rows for thumbnail caches or deleted files.
+                if (isThumbnailPath(path) || isThumbnailPath(absolutePath)) continue;
+                Folder location = legacy ? folderForAbsolutePath(path) :
+                        Folder.indexed(volume, normalizeRelative(path));
                 if (location == null) location = Folder.indexed(UNKNOWN, "");
                 if (scope != null && (!scope.volume.equals(location.volume) || !location.path.startsWith(scope.path)))
                     continue;
+                Uri uri = ContentUris.withAppendedId(collection, cursor.getLong(0));
+                if (!isReadableIndexedFile(uri, absolutePath)) continue;
                 String key = storageKey(location);
                 Section section = result.byKey.get(key);
                 if (section == null) {
                     section = new Section(key, indexedTrail(location), true);
                     result.byKey.put(key, section);
                 }
-                Media item = new Media(ContentUris.withAppendedId(collection, cursor.getLong(0)),
-                        cursor.getString(1), cursor.getString(2), video, cursor.getLong(3), true);
+                Media item = new Media(uri, cursor.getString(1), cursor.getString(2),
+                        video, cursor.getLong(3), true);
                 section.add(item);
             }
         } catch (RuntimeException ignored) {
             // Indexed access can be revoked while the activity is in the background.
         }
+    }
+
+    private boolean isReadableIndexedFile(Uri uri, String absolutePath) {
+        // Use the direct path when possible to avoid a provider call for every item.
+        if (absolutePath != null && !absolutePath.isEmpty()) {
+            try {
+                File file = new File(absolutePath);
+                if (file.isFile() && file.canRead()) return true;
+            } catch (SecurityException ignored) { }
+        }
+        // Scoped storage may prevent direct access to otherwise readable media.
+        // Open the original URI rather than relying on a cached thumbnail.
+        try (ParcelFileDescriptor descriptor = resolver.openFileDescriptor(uri, "r")) {
+            return descriptor != null;
+        } catch (IOException | RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isThumbnailPath(String path) {
+        if (path == null) return false;
+        for (String part : path.split("/")) {
+            if (".thumbnails".equalsIgnoreCase(part) || ".thumnails".equalsIgnoreCase(part))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean isThumbnailFolder(Folder folder) {
+        if (isThumbnailPath(folder.label)) return true;
+        Folder storage = folder.tree == null ? folder : storagePathForDocument(folder.tree, folder.id);
+        return storage != null && isThumbnailPath(storage.path);
     }
 
     ArrayList<Folder> pinnedFolders() {
@@ -131,13 +171,14 @@ final class GalleryLibrary {
     }
 
     private void addDocuments(ArrayList<Folder> from, int filter, Feed feed) {
+        for (Folder folder : from) if (isThumbnailFolder(folder)) return;
         ArrayDeque<ArrayList<Folder>> pending = new ArrayDeque<>();
         HashSet<String> visited = new HashSet<>();
         pending.push(from);
         while (!pending.isEmpty() && !Thread.currentThread().isInterrupted()) {
             ArrayList<Folder> path = pending.pop();
             Folder folder = path.get(path.size() - 1);
-            if (!visited.add(folder.id)) continue;
+            if (isThumbnailFolder(folder) || !visited.add(folder.id)) continue;
             Listing listing = new Listing();
             listDocuments(folder, filter, listing);
             if (listing.folderUnavailable) feed.folderUnavailable = true;
@@ -186,6 +227,7 @@ final class GalleryLibrary {
     }
 
     private void listDocuments(Folder folder, int filter, Listing result) {
+        if (isThumbnailFolder(folder)) return;
         String[] columns = {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_LAST_MODIFIED};
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(folder.tree, folder.id);
@@ -195,7 +237,8 @@ final class GalleryLibrary {
                 String id = cursor.getString(0), name = cursor.getString(1), mime = cursor.getString(2);
                 if (id == null || name == null) continue;
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    if (!id.equals(folder.id)) result.folders.add(Folder.document(folder.tree, id, name));
+                    Folder child = Folder.document(folder.tree, id, name);
+                    if (!id.equals(folder.id) && !isThumbnailFolder(child)) result.folders.add(child);
                 } else {
                     boolean video = Media.isVideo(name, mime);
                     boolean photo = !video && Media.isImage(name, mime);

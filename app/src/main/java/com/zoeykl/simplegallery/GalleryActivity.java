@@ -92,6 +92,8 @@ public final class GalleryActivity extends Activity {
     private final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(12 * 1024 * 1024) {
         @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount(); }
     };
+    // Updated on the UI thread; late thumbnail jobs must not refill an invalidated cache.
+    private int thumbnailEpoch;
     private final ArrayList<Media> items = new ArrayList<>();
     private final ArrayList<Folder> trail = new ArrayList<>();
     private final ArrayDeque<Place> backHistory = new ArrayDeque<>(), forwardHistory = new ArrayDeque<>();
@@ -110,6 +112,7 @@ public final class GalleryActivity extends Activity {
     };
     private final ContentObserver changes = new ContentObserver(handler) {
         @Override public void onChange(boolean selfChange) {
+            if (!foreground) return;
             handler.removeCallbacks(refresh);
             handler.postDelayed(refresh, 300);
         }
@@ -185,12 +188,13 @@ public final class GalleryActivity extends Activity {
         super.onResume();
         foreground = true;
         refreshTheme(false);
-        if (resumedOnce && screen == Screen.GALLERY) reload();
+        if (resumedOnce && screen == Screen.GALLERY) reloadFromForeground();
         resumedOnce = true;
     }
 
     @Override protected void onPause() {
         foreground = false;
+        handler.removeCallbacks(refresh);
         themeRequest++;
         handler.removeCallbacks(onMasterColorChange);
         observeTheme(false);
@@ -546,7 +550,7 @@ public final class GalleryActivity extends Activity {
         title.setEllipsize(TextUtils.TruncateAt.END);
         top.addView(title, new LinearLayout.LayoutParams(0, dp(compact ? 48 : 56), 1));
         addIcon(top, "⌕", "Search gallery", this::searchGallery);
-        addIcon(top, "↻", "Refresh gallery", this::reload);
+        addIcon(top, "↻", "Refresh gallery", this::reloadFromForeground);
         addIcon(top, "⚙", "Settings", this::showSettings);
         chrome.addView(top);
 
@@ -866,6 +870,24 @@ public final class GalleryActivity extends Activity {
         else empty.setText("No matching media.");
     }
 
+    private void reloadFromForeground() {
+        if (screen != Screen.GALLERY || feedView == null || destroyed) return;
+        handler.removeCallbacks(refresh);
+        rememberScroll();
+        // Do not leave the old feed visible during the fresh scan.
+        feed = new Feed();
+        adapter.rebuild();
+        empty.setText("Loading media…");
+        count.setText("");
+        invalidateThumbnails();
+        reload();
+    }
+
+    private void invalidateThumbnails() {
+        thumbnailEpoch++;
+        cache.evictAll();
+    }
+
     private void reload() {
         if (screen != Screen.GALLERY || feedView == null || destroyed) return;
         rememberScroll();
@@ -879,6 +901,7 @@ public final class GalleryActivity extends Activity {
             runOnUiThread(() -> {
                 if (destroyed || query != queryGeneration || feedView == null) return;
                 feed = loaded;
+                invalidateThumbnails();
                 refreshFeed();
             });
         });
@@ -2316,15 +2339,19 @@ public final class GalleryActivity extends Activity {
             image.setImageDrawable(null);
             fallback.setVisibility(VISIBLE);
             String key = media.uri + "@" + media.date;
+            int epoch = thumbnailEpoch;
             bound = key;
             Bitmap cached = cache.get(key);
             if (cached != null) { show(cached); return; }
             load = thumbnails.submit(() -> {
                 if (Thread.currentThread().isInterrupted()) return;
                 Bitmap bitmap = thumbnail(media);
-                if (bitmap == null) return;
-                cache.put(key, bitmap);
-                runOnUiThread(() -> { if (!destroyed && key.equals(bound)) show(bitmap); });
+                if (bitmap == null || Thread.currentThread().isInterrupted()) return;
+                runOnUiThread(() -> {
+                    if (destroyed || epoch != thumbnailEpoch) return;
+                    cache.put(key, bitmap);
+                    if (key.equals(bound)) show(bitmap);
+                });
             });
         }
 
